@@ -19,6 +19,10 @@ request-vs-response status contract that the P-7 author misread.
 
 ---
 
+## [0.37.69] - 2026-11-28
+### Added
+- A paper-only Liquidity Incentive launchd template and a summary for the public quoter. `deploy/com.jake.kalshi-lip-paper.plist.template` runs `scripts/start_lip_paper.sh`, which rotates the launchd logs and then runs the quoter on KXTRUMPACT and KXEOWEEK at 50 contracts, a 60 second interval, and 10 markets. `LIVE_TRADING_ENABLED` stays false. The template has no API keys. The quoter retries a public GET 429 with backoff, skips a market when either bid side is empty, and `--summary` prints each program and each UTC day from `logs/state/lip_paper/`. Paper reward uses Kalshi's $1.00 per-program minimum and cent floor. The totals line names the day count. No signed request and no order.
+
 ## [0.37.68] - 2026-11-15
 ### Added
 - A maker-versus-taker paper log. After an explicit Grok yes, and before the order is sent, one JSONL row is appended at `logs/state/maker_taker_paper.jsonl`. The row records the book already fetched: best ask, ask minus one cent, resting size at that bid, and the queue ahead. Taker and maker fees come from the published Kalshi schedule and the series fee type. The offline scorer reads that file, or a candidate file, against the public trades tape. A resting NO bid can use the Scout rule that a print at the bid does not fill. No order payload changes. `EVENT_NEWS_MAKER_FIRST` stays off. Rows accumulate only once politics runs again.
