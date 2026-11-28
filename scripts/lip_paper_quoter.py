@@ -193,6 +193,9 @@ def public_path_allowed(path: str) -> bool:
     """True only for public incentive, market, order-book, and trade reads."""
     if path in {"/trade-api/v2/incentive_programs", "/trade-api/v2/markets/trades"}:
         return True
+    series_prefix = "/trade-api/v2/series/"
+    if path.startswith(series_prefix):
+        return _ticker_ok(path[len(series_prefix):])
     prefix = "/trade-api/v2/markets/"
     if not path.startswith(prefix):
         return False
@@ -568,10 +571,12 @@ def apply_trades(
     trades: Sequence[TradePrint],
     *,
     now: datetime,
+    maker_free: bool = False,
 ) -> tuple[Resting, tuple[PaperFill, ...], Decimal, tuple[str, ...]]:
     """Fills one resting bid. Returned ids are prints inside this quote's window.
 
     Both sides of one ticker see the same prints. A print hits only one side.
+    ``maker_free`` is True when the series fee_type charges takers only.
     """
     current = quote
     fills: list[PaperFill] = []
@@ -588,13 +593,16 @@ def apply_trades(
         current, quantity = consume(current, price, trade.count)
         if quantity <= 0:
             continue
-        fee, accumulator = maker_fee(
-            price_cents=current.price_cents,
-            quantity=quantity,
-            accumulator=current.fee_accumulator,
-            order_id=current.order_id,
-            now=trade.created,
-        )
+        if maker_free:
+            fee, accumulator = Decimal(0), current.fee_accumulator
+        else:
+            fee, accumulator = maker_fee(
+                price_cents=current.price_cents,
+                quantity=quantity,
+                accumulator=current.fee_accumulator,
+                order_id=current.order_id,
+                now=trade.created,
+            )
         current = replace(current, fee_accumulator=accumulator)
         fills.append(
             PaperFill(
@@ -737,6 +745,7 @@ def run_cycle(
     behind: int,
     max_markets: int,
     series: Sequence[str],
+    maker_free_series: frozenset[str] = frozenset(),
 ) -> CycleReport:
     if type(contracts) is not int or not CONTRACTS_MIN <= contracts <= CONTRACTS_MAX:
         raise ValueError("contracts")
@@ -797,7 +806,12 @@ def run_cycle(
             if mark is not None and trade.created == mark and trade.trade_id in boundaries.get(quote.ticker, set()):
                 continue
             fresh.append(trade)
-        updated, fills, fee, considered = apply_trades(quote, fresh, now=until)
+        updated, fills, fee, considered = apply_trades(
+            quote,
+            fresh,
+            now=until,
+            maker_free=quote.ticker.split("-", 1)[0].upper() in maker_free_series,
+        )
         quotes[key] = updated
         considered_set = set(considered)
         touched.setdefault(quote.ticker, []).extend(trade for trade in fresh if trade.trade_id in considered_set)
@@ -1205,6 +1219,33 @@ def fetch_programs(
     return found, notes
 
 
+MAKER_FREE_FEE_TYPES = frozenset({"quadratic"})
+
+
+def fetch_maker_free_series(
+    get_json: Callable[[str, Mapping[str, str]], Mapping[str, object]],
+    series: Sequence[str],
+) -> frozenset[str]:
+    """Series whose published fee_type charges no maker fee.
+
+    A failed or unknown read keeps the maker fee, so paper never looks cheaper
+    than the exchange.
+    """
+    free: set[str] = set()
+    for name in series:
+        if not _ticker_ok(name):
+            continue
+        try:
+            payload = get_json(f"/trade-api/v2/series/{name}", {})
+        except (OSError, ValueError, PublicPathError):
+            continue
+        row = payload.get("series") if isinstance(payload.get("series"), Mapping) else payload
+        fee_type = str(row.get("fee_type") or "").strip().lower() if isinstance(row, Mapping) else ""
+        if fee_type in MAKER_FREE_FEE_TYPES:
+            free.add(name.upper())
+    return frozenset(free)
+
+
 def fetch_market(get_json: Callable[[str, Mapping[str, str]], Mapping[str, object]], ticker: str) -> MarketView:
     if not _ticker_ok(ticker):
         raise PublicPathError(ticker)
@@ -1274,6 +1315,7 @@ def execute(
     state = load_state(state_path)
     started = datetime.now(timezone.utc) if now is None else now
     programs, notes = fetch_programs(get_json, series)
+    maker_free_series = fetch_maker_free_series(get_json, series)
     active = [program for program in programs if program.start <= started < program.end]
     markets: dict[str, MarketView] = {}
     books: dict[str, Book] = {}
@@ -1332,6 +1374,7 @@ def execute(
         behind=behind,
         max_markets=max_markets,
         series=series,
+        maker_free_series=maker_free_series,
     )
     if notes:
         report = CycleReport(tuple(notes) + report.lines, report.state)

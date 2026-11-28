@@ -695,3 +695,35 @@ def test_a_bad_incentive_row_does_not_drop_the_rest() -> None:
     found, notes = lip.fetch_programs(get_json, ("KXTRUTHSOCIAL",))
     assert [item.ticker for item in found] == [TICKER]
     assert notes and "NOT A TICKER" in notes[0]
+
+
+def test_maker_free_series_fills_pay_no_maker_fee() -> None:
+    quote = _quote("yes", 40)
+    trades = [_trade("hit", created=quote.placed_at + timedelta(seconds=1), yes=40, book="ask", count="20")]
+    _updated, charged, charged_fee, _ = lip.apply_trades(quote, trades, now=NOW)
+    _updated, free, free_fee, _ = lip.apply_trades(quote, trades, now=NOW, maker_free=True)
+    assert charged_fee > 0
+    assert free_fee == 0
+    assert [fill.fee for fill in free] == [Decimal(0)]
+    assert [fill.quantity for fill in free] == [fill.quantity for fill in charged]
+
+
+def test_maker_free_series_reads_published_fee_type_and_fails_closed() -> None:
+    answers = {
+        "/trade-api/v2/series/KXTRUMPACT": {"series": {"fee_type": "quadratic"}},
+        "/trade-api/v2/series/KXAAAGASM": {"series": {"fee_type": "quadratic_with_maker_fees"}},
+    }
+
+    def get_json(path, params):
+        if path not in answers:
+            raise OSError("status 500")
+        return answers[path]
+
+    free = lip.fetch_maker_free_series(get_json, ("KXTRUMPACT", "KXAAAGASM", "KXEOWEEK"))
+    assert free == frozenset({"KXTRUMPACT"})
+
+
+def test_series_reads_are_on_the_public_allowlist() -> None:
+    assert lip.public_path_allowed("/trade-api/v2/series/KXTRUMPACT")
+    assert not lip.public_path_allowed("/trade-api/v2/series/../portfolio")
+    assert not lip.public_path_allowed("/trade-api/v2/series/")
