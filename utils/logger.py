@@ -39,7 +39,7 @@ import shutil
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypeVar
 
@@ -811,10 +811,10 @@ class TradeLogStore:
             f.flush()
             os.fsync(f.fileno())
 
-    def _archive_path_for_day(self, day: datetime.date) -> Path:
+    def _archive_path_for_day(self, day: date) -> Path:
         return self._archive_root / f"{day:%Y}" / f"{day:%m}" / f"{day:%Y-%m-%d}.jsonl"
 
-    def _rotate_live_to_archive(self, current_day: datetime.date) -> None:
+    def _rotate_live_to_archive(self, current_day: date) -> None:
         archive_path = self._archive_path_for_day(current_day)
         if archive_path.exists():
             self._append_file(self._live_path, archive_path)
@@ -834,7 +834,7 @@ class TradeLogStore:
             self._append_file(self._live_path, archive_path)
             self._truncate_live()
 
-    def _current_live_day(self) -> datetime.date | None:
+    def _current_live_day(self) -> date | None:
         return self._infer_day_from_file(self._live_path)
 
     def _append_file(self, source: Path, dest: Path) -> None:
@@ -849,7 +849,7 @@ class TradeLogStore:
         with open(self._live_path, "w", encoding="utf-8", newline="\n"):
             pass
 
-    def _infer_day_from_file(self, path: Path) -> datetime.date | None:
+    def _infer_day_from_file(self, path: Path) -> date | None:
         if not path.exists():
             return None
         try:
