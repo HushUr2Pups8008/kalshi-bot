@@ -2,7 +2,7 @@
 # (the repo is run as scripts + tests, not an installable package).
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py314"
 line-length = 120
 extend-exclude = [
     ".venv",

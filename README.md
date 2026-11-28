@@ -42,10 +42,10 @@ Older research code can still call a local model. The desks above do not.
 
 ## Setup
 
-Python 3.11, as in `.python-version`.
+Python 3.14, as in `.python-version` and CI.
 
 ```bash
-python3.11 -m venv .venv
+python3.14 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 pip install -r requirements-dev.txt

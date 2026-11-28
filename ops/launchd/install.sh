@@ -67,7 +67,7 @@ done
 # ── Sanity checks ─────────────────────────────────────────────────────────────
 if [[ ! -x "$VENV_PYTHON" ]]; then
     echo "ERROR: venv python not found at $VENV_PYTHON" >&2
-    echo "       run: python3.11 -m venv .venv && pip install -r requirements.txt" >&2
+    echo "       run: python3.14 -m venv .venv && pip install -r requirements.txt" >&2
     exit 1
 fi
 
