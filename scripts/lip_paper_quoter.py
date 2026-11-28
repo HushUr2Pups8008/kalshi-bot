@@ -20,6 +20,9 @@ to the cent.
 
 Fair value comes only from utils.countable_series_shadow. A series that is
 not in that model is skipped. A short run scores only the seconds it saw.
+A market with no bids on one side is skipped: a resting bid there would take
+the other side. Public 429 responses back off and retry. `--summary` reads
+logs/state/lip_paper/ and does not open a socket.
 """
 
 from __future__ import annotations
@@ -64,6 +67,9 @@ CENTI_CENTS_PER_DOLLAR = Decimal("10000")
 TARGET_MIN = Decimal("100")
 TARGET_MAX = Decimal("20000")
 STATE_VERSION = 2
+_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0)
+_BACKOFF_CAP_SECONDS = 30.0
+_GET_ATTEMPTS = 5
 
 Opener = Callable[..., object]
 Fetch = Callable[[str], str]
@@ -160,6 +166,7 @@ class PaperFill:
     quantity: Decimal
     fee: Decimal
     filled_at: datetime
+    result: str = ""
 
 
 @dataclass(frozen=True)
@@ -183,6 +190,8 @@ class PaperState:
     tracked: tuple[TrackedProgram, ...] = ()
     trade_mark: tuple[tuple[str, str], ...] = ()
     trade_ids: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    snapshot_at: tuple[str, ...] = ()
+    settled_fills: tuple[PaperFill, ...] = ()
 
     @staticmethod
     def empty() -> PaperState:
@@ -209,14 +218,77 @@ def _ticker_ok(ticker: str) -> bool:
     return all(char.isalnum() or char in "-_." for char in ticker)
 
 
+def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Seconds to wait after a public 429. Retry-After is capped."""
+    raw = ""
+    headers = getattr(exc, "headers", None)
+    if headers is not None:
+        raw = str(headers.get("Retry-After") or "").strip()
+    delay: float | None = None
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = -1.0
+        if parsed >= 0:
+            delay = parsed
+    if delay is None:
+        delay = _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)]
+    if delay < 0:
+        delay = 0.0
+    return min(delay, _BACKOFF_CAP_SECONDS)
+
+
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    close = getattr(exc, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:
+        return
+
+
 def public_get(
     path: str,
     params: Mapping[str, str] | None = None,
     *,
     timeout: float = 20.0,
     opener: Opener | None = None,
+    sleeper: Callable[[float], None] | None = None,
+    max_attempts: int = _GET_ATTEMPTS,
 ) -> dict[str, object]:
-    """GET one allowlisted public path. No body and no credential header."""
+    """GET one allowlisted public path. No body and no credential header.
+
+    A 429 is retried with backoff. Any other status is returned at once.
+    """
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ValueError("attempts")
+    sleep = time.sleep if sleeper is None else sleeper
+    for attempt in range(max_attempts):
+        try:
+            return _public_get_once(path, params, timeout=timeout, opener=opener)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            retry = code == 429 and attempt + 1 < max_attempts
+            delay = _retry_delay(exc, attempt) if retry else 0.0
+            _close_http_error(exc)
+            if retry:
+                print(f"retry GET {path} status 429 delay_s={delay:.3f}", file=sys.stderr)
+                sleep(delay)
+                continue
+            raise OSError(f"status {code}") from None
+    raise OSError("status 429")
+
+
+def _public_get_once(
+    path: str,
+    params: Mapping[str, str] | None = None,
+    *,
+    timeout: float = 20.0,
+    opener: Opener | None = None,
+) -> dict[str, object]:
+    """One public GET. HTTPError is left for the caller to retry or wrap."""
     if not public_path_allowed(path):
         raise PublicPathError(path)
     query = urllib.parse.urlencode(list((params or {}).items()))
@@ -228,6 +300,7 @@ def public_get(
         method="GET",
         headers={"Accept": "application/json", "User-Agent": "kalshi-bot-lip-paper"},
     )
+    print(f"GET {path}", file=sys.stderr)
     open_fn = opener or _open_public
     try:
         with open_fn(request, timeout=timeout) as response:
@@ -237,8 +310,8 @@ def public_get(
             if not public_path_allowed(final.path):
                 raise OSError("path")
             payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise OSError(f"status {exc.code}") from None
+    except urllib.error.HTTPError:
+        raise
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         if isinstance(exc, OSError) and str(exc) in {"host", "path"}:
             raise
@@ -844,6 +917,11 @@ def run_cycle(
             lines.append(f"skip {ticker} reason=book_unread")
             continue
         quiet = public_snapshot(book, program.target, program.discount)
+        if not book.yes or not book.no:
+            # An empty bid side has no queue. A resting bid there takes the other side.
+            observed.append((key, ticker, quiet))
+            lines.append(f"skip {ticker} reason=one_sided")
+            continue
         probability, reason = probabilities.get(ticker, (None, "probability"))
         if probability is None:
             observed.append((key, ticker, quiet))
@@ -918,6 +996,7 @@ def run_cycle(
     final_quotes = tuple(sorted((*replaced.values(), *retained), key=lambda quote: (quote.ticker, quote.side)))
     fills = state.fills + tuple(new_fills)
     settled = state.settled_pnl
+    settled_fills = list(state.settled_fills)
     open_fills: list[PaperFill] = []
     by_market_result = {ticker: market.result for ticker, market in markets.items()}
     grouped: dict[str, list[PaperFill]] = {}
@@ -926,11 +1005,19 @@ def run_cycle(
     for ticker, group in grouped.items():
         result = by_market_result.get(ticker, "")
         if result in {"yes", "no"}:
-            settled += settlement_pnl(group, result)
-            lines.append(f"settle {ticker} result={result} inventory_pnl={settlement_pnl(group, result)}")
+            inventory = settlement_pnl(group, result)
+            settled += inventory
+            settled_fills.extend(replace(fill, result=result) for fill in group)
+            lines.append(f"settle {ticker} result={result} inventory_pnl={inventory}")
         else:
             open_fills.extend(group)
 
+    prior_at = state.snapshot_at
+    if len(prior_at) < len(state.snapshots):
+        prior_at = prior_at + tuple("" for _ in range(len(state.snapshots) - len(prior_at)))
+    elif len(prior_at) > len(state.snapshots):
+        prior_at = prior_at[: len(state.snapshots)]
+    observed_at = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     new_state = PaperState(
         quotes=final_quotes,
         fills=tuple(open_fills),
@@ -942,6 +1029,8 @@ def run_cycle(
         tracked=tuple(sorted(tracked.values(), key=lambda item: (item.ticker, item.program_id))),
         trade_mark=tuple(sorted((ticker, stamp.strftime("%Y-%m-%dT%H:%M:%SZ")) for ticker, stamp in marks.items())),
         trade_ids=tuple(sorted((ticker, tuple(sorted(ids))) for ticker, ids in boundaries.items())),
+        snapshot_at=prior_at + tuple(observed_at for _ in observed),
+        settled_fills=tuple(settled_fills),
     )
     payouts = _payouts(new_state)
     reward_total = sum(payouts.values(), Decimal("0.00"))
@@ -1080,6 +1169,8 @@ def save_state(path: Path, state: PaperState) -> None:
         "tracked": [_dump(item) for item in state.tracked],
         "trade_mark": [[ticker, stamp] for ticker, stamp in state.trade_mark],
         "trade_ids": [[ticker, list(ids)] for ticker, ids in state.trade_ids],
+        "snapshot_at": list(state.snapshot_at),
+        "settled_fills": [_dump(fill) for fill in state.settled_fills],
     }
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1101,6 +1192,18 @@ def _quote_from(row: Mapping[str, object]) -> Resting:
     )
 
 
+def _fill_from(row: Mapping[str, object]) -> PaperFill:
+    return PaperFill(
+        ticker=str(row["ticker"]),
+        side=str(row["side"]),
+        price_cents=int(row["price_cents"]),
+        quantity=Decimal(str(row["quantity"])),
+        fee=Decimal(str(row["fee"])),
+        filled_at=_when(row["filled_at"]),
+        result=str(row.get("result") or ""),
+    )
+
+
 def load_state(path: Path) -> PaperState:
     if not path.exists():
         return PaperState.empty()
@@ -1108,17 +1211,7 @@ def load_state(path: Path) -> PaperState:
     if not isinstance(raw, dict) or raw.get("version") != STATE_VERSION:
         raise ValueError("state")
     quotes = tuple(_quote_from(row) for row in raw.get("quotes") or [])
-    fills = tuple(
-        PaperFill(
-            ticker=str(row["ticker"]),
-            side=str(row["side"]),
-            price_cents=int(row["price_cents"]),
-            quantity=Decimal(str(row["quantity"])),
-            fee=Decimal(str(row["fee"])),
-            filled_at=_when(row["filled_at"]),
-        )
-        for row in raw.get("fills") or []
-    )
+    fills = tuple(_fill_from(row) for row in raw.get("fills") or [])
     snapshots = tuple(
         (
             str(program_id),
@@ -1147,6 +1240,8 @@ def load_state(path: Path) -> PaperState:
     )
     trade_mark = tuple((str(ticker), str(stamp)) for ticker, stamp in raw.get("trade_mark") or [])
     trade_ids = tuple((str(ticker), tuple(str(item) for item in ids)) for ticker, ids in raw.get("trade_ids") or [])
+    snapshot_at = tuple(str(item) for item in raw.get("snapshot_at") or [])
+    settled_fills = tuple(_fill_from(row) for row in raw.get("settled_fills") or [])
     return PaperState(
         quotes,
         fills,
@@ -1158,6 +1253,8 @@ def load_state(path: Path) -> PaperState:
         tracked,
         trade_mark,
         trade_ids,
+        snapshot_at,
+        settled_fills,
     )
 
 
@@ -1341,9 +1438,208 @@ def execute(
     return report
 
 
+def _day_key(stamp: str) -> str:
+    if len(stamp) >= 10 and stamp[4] == "-" and stamp[7] == "-":
+        return stamp[:10]
+    return "unknown"
+
+
+def _share_text(score: Decimal) -> str:
+    return format(score.quantize(Decimal("0.000001")), "f")
+
+
+def _money(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def _marks_from_count_model(path: Path) -> dict[str, Decimal]:
+    """Last finite count-model probability per ticker. Missing file is empty."""
+    found: dict[str, Decimal] = {}
+    if not path.is_file():
+        return found
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get("ticker") or "")
+        raw = row.get("probability")
+        if not ticker or not isinstance(raw, str):
+            continue
+        try:
+            probability = Decimal(raw)
+        except (ArithmeticError, ValueError):
+            continue
+        if probability.is_finite() and 0 <= probability <= 1:
+            found[ticker] = probability
+    return found
+
+
+def _program_id_for_fill(state: PaperState, fill: PaperFill) -> str:
+    matches = [item for item in state.tracked if item.ticker == fill.ticker]
+    if not matches:
+        return f"unassigned:{fill.ticker}"
+    later = [item for item in matches if item.end >= fill.filled_at]
+    chosen = (
+        min(later, key=lambda item: (item.end, item.program_id))
+        if later
+        else max(matches, key=lambda item: (item.end, item.program_id))
+    )
+    return chosen.program_id
+
+
+def _ticker_for(state: PaperState, program_id: str) -> str:
+    if program_id.startswith("unassigned:"):
+        return program_id.split(":", 1)[1]
+    for item in state.tracked:
+        if item.program_id == program_id:
+            return item.ticker
+    for pid, ticker, _snapshot in state.snapshots:
+        if pid == program_id:
+            return ticker
+    return program_id
+
+
+def _sample_parts(
+    rows: Sequence[Snapshot],
+    reward: Decimal,
+    cap: Decimal | None,
+) -> tuple[int, int, Decimal, Decimal]:
+    qualifying = [row for row in rows if not row.excluded]
+    participant = sum((row.participant_score for row in qualifying), Decimal(0))
+    share = Decimal(0) if participant == 0 else sum((row.our_score for row in qualifying), Decimal(0)) / participant
+    paid = sample_payout(rows, reward, cap) if rows else Decimal("0.00")
+    return len(rows), len(qualifying), share, paid
+
+
+def _fill_value(fill: PaperFill, marks: Mapping[str, Decimal]) -> tuple[Decimal, Decimal] | None:
+    """Settlement or count-model mark, minus the maker fee. None when unmarked."""
+    if fill.result in {"yes", "no"}:
+        gross = settlement_pnl((fill,), fill.result)
+    else:
+        probability = marks.get(fill.ticker)
+        if probability is None:
+            return None
+        gross = model_mark((fill,), probability)
+    return gross - fill.fee, fill.fee
+
+
+def _prices(fills: Sequence[PaperFill]) -> str:
+    if not fills:
+        return "-"
+    return ",".join(str(price) for price in sorted({fill.price_cents for fill in fills}))
+
+
+def _qty(fills: Sequence[PaperFill]) -> str:
+    return format(sum((fill.quantity for fill in fills), Decimal(0)), "f")
+
+
+def render_summary(state: PaperState, marks: Mapping[str, Decimal]) -> str:
+    """Per program and per UTC day. The $1 minimum applies inside each sample_payout.
+
+    A day line is that day's own sample. The program line pools every snapshot
+    for that program, which is the published payout, not the sum of the days.
+    The totals line adds those program payouts once and names the day count.
+    """
+    known = {item.program_id: item for item in state.tracked}
+    times = list(state.snapshot_at)
+    by_program: dict[str, dict[str, list[Snapshot]]] = {}
+    for index, (program_id, _ticker, snapshot) in enumerate(state.snapshots):
+        day = _day_key(times[index] if index < len(times) else "")
+        by_program.setdefault(program_id, {}).setdefault(day, []).append(snapshot)
+    fill_days: dict[str, dict[str, list[PaperFill]]] = {}
+    for fill in (*state.settled_fills, *state.fills):
+        program_id = _program_id_for_fill(state, fill)
+        day = fill.filled_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        by_program.setdefault(program_id, {})
+        fill_days.setdefault(program_id, {}).setdefault(day, []).append(fill)
+
+    lines: list[str] = []
+    total_seen = 0
+    total_qualifying = 0
+    total_reward = Decimal("0.00")
+    total_pnl = Decimal(0)
+    total_fee = Decimal(0)
+    total_fills: list[PaperFill] = []
+    days: set[str] = set()
+
+    def emit(kind: str, ident: str, rows: Sequence[Snapshot], fills: Sequence[PaperFill], reward: Decimal, cap: Decimal | None) -> None:
+        seen, qualifying, share, paid = _sample_parts(rows, reward, cap)
+        pnl = Decimal(0)
+        fee = Decimal(0)
+        unmarked = 0
+        for fill in fills:
+            valued = _fill_value(fill, marks)
+            if valued is None:
+                unmarked += 1
+                continue
+            pnl += valued[0]
+            fee += valued[1]
+        net = paid + pnl
+        unmarked_text = f" unmarked={unmarked}" if unmarked else ""
+        lines.append(
+            f"{kind} {ident} seen={seen} qualifying={qualifying} share={_share_text(share)} "
+            f"reward={_money(paid)} fills={len(fills)} qty={_qty(fills)} prices={_prices(fills)} "
+            f"pnl={_money(pnl)} fee={_money(fee)} net={_money(net)}{unmarked_text}"
+        )
+
+    program_ids = sorted(by_program, key=lambda program_id: (_ticker_for(state, program_id), program_id))
+    for program_id in program_ids:
+        program = known.get(program_id)
+        reward = Decimal(0) if program is None else program.reward
+        cap = None if program is None else program.cap
+        ticker = _ticker_for(state, program_id)
+        day_rows = by_program[program_id]
+        program_fills = [fill for fills in fill_days.get(program_id, {}).values() for fill in fills]
+        pooled = [snapshot for rows in day_rows.values() for snapshot in rows]
+        emit("program", f"{program_id} ticker={ticker}", pooled, program_fills, reward, cap)
+        paid = sample_payout(pooled, reward, cap) if pooled else Decimal("0.00")
+        total_reward += paid
+        total_seen += len(pooled)
+        total_qualifying += sum(1 for snapshot in pooled if not snapshot.excluded)
+        for fill in program_fills:
+            valued = _fill_value(fill, marks)
+            if valued is None:
+                continue
+            total_pnl += valued[0]
+            total_fee += valued[1]
+        total_fills.extend(program_fills)
+        for day in sorted(set(day_rows) | set(fill_days.get(program_id, {}))):
+            days.add(day)
+            emit(
+                "day",
+                f"{program_id} {day}",
+                day_rows.get(day, ()),
+                fill_days.get(program_id, {}).get(day, ()),
+                reward,
+                cap,
+            )
+    lines.append(
+        f"totals n_days={len(days)} seen={total_seen} qualifying={total_qualifying} "
+        f"reward={_money(total_reward)} fills={len(total_fills)} qty={_qty(total_fills)} "
+        f"pnl={_money(total_pnl)} fee={_money(total_fee)} net={_money(total_reward + total_pnl)}"
+    )
+    return "\n".join(lines)
+
+
+def format_summary(output_dir: Path) -> str:
+    """Read the paper directory. No socket and no credential."""
+    state = load_state(output_dir / "state.json")
+    return render_summary(state, _marks_from_count_model(output_dir / "count_model.jsonl"))
+
+
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Paper-quote Kalshi liquidity incentives. No orders.")
     parser.add_argument("--once", action="store_true", help="Run one pass and exit.")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Read logs/state/lip_paper and print the paper sample. No network.",
+    )
     parser.add_argument("--interval", type=int, default=60, help="Seconds between passes.")
     parser.add_argument("--contracts", type=int, default=CONTRACTS_MIN)
     parser.add_argument("--behind", type=int, default=BEHIND_MAX)
@@ -1368,11 +1664,27 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return args
 
 
+def _keep_going_after_429(exc: BaseException, *, continuous: bool, interval: int, sleeper: Callable[[float], None]) -> bool:
+    """A public 429 must not crash the paper loop into a launchd restart storm."""
+    if continuous and str(exc).startswith("status 429"):
+        print(f"retry later status 429 interval_s={interval}", file=sys.stderr)
+        sleeper(interval)
+        return True
+    return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     if os.environ.get("LIVE_TRADING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
         print("refusing to run while LIVE_TRADING_ENABLED is set", file=sys.stderr)
         return 2
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.summary:
+        try:
+            print(format_summary(OUTPUT_DIR))
+        except (OSError, ValueError) as exc:
+            print(f"stop {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        return 0
     passes = 1 if args.once else None
     done = 0
     while passes is None or done < passes:
@@ -1386,6 +1698,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 get_json=public_get,
             )
         except (OSError, ValueError, PublicPathError) as exc:
+            if _keep_going_after_429(exc, continuous=passes is None, interval=args.interval, sleeper=time.sleep):
+                continue
             print(f"stop {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         print("\n".join(report.lines))
