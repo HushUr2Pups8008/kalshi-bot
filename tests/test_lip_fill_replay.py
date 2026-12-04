@@ -122,3 +122,19 @@ def test_simulate_rejects_bad_queue() -> None:
     with pytest.raises(ValueError):
         replay.simulate(_program(), (T0, T0), [], [], "yes", size=1, inventory_cap=1, queue="mid",
                         share=lambda n: Decimal(0), maker_free=True)
+
+
+def test_paging_stops_once_a_page_is_older_than_window() -> None:
+    calls: list[dict[str, str]] = []
+    old = {"end_date": "2026-09-01T00:00:00Z"}
+    new = {"end_date": "2026-11-20T00:00:00Z"}
+
+    def get(path: str, params: dict[str, str]) -> dict[str, object]:
+        calls.append(params)
+        batch = [new] if len(calls) == 1 else [old]
+        return {"incentive_programs": batch, "next_cursor": "more"}
+
+    stop = replay._ended_before(datetime(2026, 10, 20, tzinfo=timezone.utc))
+    rows = replay.pages(get, "/x", {}, "incentive_programs", stop=stop)
+    assert rows == [new, old]
+    assert len(calls) == 2

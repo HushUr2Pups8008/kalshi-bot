@@ -141,7 +141,15 @@ def make_getter(cache_dir: Path | None, attempts: int = 5) -> Getter:
     return get
 
 
-def pages(get: Getter, path: str, params: Mapping[str, str], key: str, max_pages: int = 200) -> list[object]:
+def pages(
+    get: Getter,
+    path: str,
+    params: Mapping[str, str],
+    key: str,
+    max_pages: int = 200,
+    stop: Callable[[list[object]], bool] | None = None,
+) -> list[object]:
+    """Follow cursors. ``stop(batch)`` True ends paging after that batch (newest-first feeds)."""
     rows: list[object] = []
     cursor = ""
     for _ in range(max_pages):
@@ -154,7 +162,7 @@ def pages(get: Getter, path: str, params: Mapping[str, str], key: str, max_pages
             raise ValueError(key)
         rows.extend(batch)
         cursor = str(payload.get("next_cursor") or payload.get("cursor") or "")
-        if not cursor:
+        if not cursor or (stop is not None and stop(batch)):
             return rows
     raise OSError(f"too many pages {path}")
 
@@ -400,10 +408,26 @@ def simulate(
 # ---------------------------------------------------------------- data gathering
 
 
-def list_programs(get: Getter, status: str) -> list[Incentive]:
+def _ended_before(cutoff: datetime) -> Callable[[list[object]], bool]:
+    """True when every program in a page ended before ``cutoff``."""
+
+    def check(batch: list[object]) -> bool:
+        ends: list[datetime] = []
+        for row in batch:
+            try:
+                ends.append(datetime.fromisoformat(str(row.get("end_date")).replace("Z", "+00:00")))  # type: ignore[union-attr]
+            except (AttributeError, ValueError):
+                return False
+        return bool(ends) and max(ends) < cutoff
+
+    return check
+
+
+def list_programs(get: Getter, status: str, since: datetime | None = None) -> list[Incentive]:
     rows = pages(
         get, "/trade-api/v2/incentive_programs",
         {"type": "liquidity", "status": status, "limit": "1000"}, "incentive_programs",
+        stop=None if since is None else _ended_before(since - timedelta(days=2)),
     )
     found: list[Incentive] = []
     for row in rows:
@@ -566,7 +590,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     past: list[Incentive] = []
     for status in ("paid_out", "closed"):
-        past.extend(list_programs(get, status))
+        past.extend(list_programs(get, status, since=now - timedelta(days=args.days)))
     active = list_programs(nocache, "active")
     picked = pick_programs(
         past, since=now - timedelta(days=args.days), now=now,
