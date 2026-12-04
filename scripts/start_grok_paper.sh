@@ -25,6 +25,10 @@ export EVENT_NEWS_GROK_EXIT_WATCH=true
 export EVENT_NEWS_GROK_GROUNDING=true
 export EVENT_NEWS_GROK_KALSHI_SERIES=false
 export GROK_DAILY_USD_CAP=3
+# Paid paper calls are paused. The sidecar pins its own cap to $0 while this
+# is true; free scans keep running. The live veto is in the politics process
+# and does not read this. Set GROK_PAPER_PAUSED=false in the plist to resume.
+export GROK_PAPER_PAUSED="${GROK_PAPER_PAUSED:-true}"
 
 PY="$ROOT/.venv/bin/python"
 SCRIPT="$ROOT/scripts/grok_paper_sidecar.py"

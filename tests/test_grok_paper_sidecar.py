@@ -998,3 +998,67 @@ def test_health_script_does_not_refresh_a_fixture_root() -> None:
 def test_default_paper_db_path_is_not_the_politics_database() -> None:
     assert PAPER_DB_PATH.name == "grok_paper.db"
     assert "paper_trades" not in str(PAPER_DB_PATH)
+
+
+def _clear_sidecar_env(monkeypatch) -> None:
+    import os
+
+    for name in (
+        "GROK_DAILY_USD_CAP",
+        "GROK_PAPER_PAUSED",
+        "LIVE_TRADING_ENABLED",
+        "KALSHI_GROK_PAPER_SIDECAR",
+        "PAPER_COHORT_ID",
+        "EVENT_NEWS_GROK_EDGE_SCAN",
+        "EVENT_NEWS_GROK_EXIT_WATCH",
+        "EVENT_NEWS_GROK_GROUNDING",
+        "EVENT_NEWS_GROK_KALSHI_SERIES",
+        "POLYMARKET_US_ENABLED",
+        "POLYMARKET_US_LIVE_TRADING_ENABLED",
+    ):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+        monkeypatch.delenv(name)
+
+
+def test_paused_sidecar_cannot_reserve_a_paid_call(monkeypatch, tmp_path: Path) -> None:
+    """The pause must stop money, not just print a line.
+
+    The launcher exports a $3 cap. When paused, every paid kind (scan,
+    series, exit) must fail the reserve, so no xAI request goes out.
+    """
+    import os
+    from decimal import Decimal
+
+    from utils.event_news_grok_edge import _call_cap, _daily_cap, _reserve_spend
+
+    _clear_sidecar_env(monkeypatch)
+    monkeypatch.setenv("GROK_DAILY_USD_CAP", "3")
+    monkeypatch.setenv("GROK_PAPER_PAUSED", "true")
+    arm_sidecar_environment()
+    assert os.environ["GROK_DAILY_USD_CAP"] == "0"
+    spend = tmp_path / "spend.json"
+    for kind in ("scan", "series", "exit"):
+        cap = _call_cap(_daily_cap(os.environ), kind, Decimal("100"))
+        assert _reserve_spend(spend, Decimal("0.0001"), cap=cap, now=None) is None
+    assert not spend.exists()
+
+
+def test_unpaused_sidecar_keeps_its_cap(monkeypatch) -> None:
+    """Resuming is one flag. false or unset leaves the explicit cap alone."""
+    import os
+
+    for value in ("false", None):
+        _clear_sidecar_env(monkeypatch)
+        monkeypatch.setenv("GROK_DAILY_USD_CAP", "3")
+        if value is not None:
+            monkeypatch.setenv("GROK_PAPER_PAUSED", value)
+        arm_sidecar_environment()
+        assert os.environ["GROK_DAILY_USD_CAP"] == "3"
+
+
+def test_launcher_defaults_to_paused() -> None:
+    """The installed plist does not set the flag, so the launcher default rules."""
+    text = (Path(__file__).resolve().parents[1] / "scripts" / "start_grok_paper.sh").read_text(
+        encoding="utf-8"
+    )
+    assert 'export GROK_PAPER_PAUSED="${GROK_PAPER_PAUSED:-true}"' in text
