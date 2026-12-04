@@ -13,6 +13,7 @@ from pathlib import Path
 
 LOCK_NAME = "bot_runtime.kalshi-grok-paper.lock"
 COHORT_ID = "kalshi-event-news-20260820"
+PAUSE_ENV = "GROK_PAPER_PAUSED"
 
 
 def refuse_live_trading() -> None:
@@ -37,6 +38,20 @@ def arm_sidecar_environment() -> None:
         "[POLYMARKET_PAPER] active venue=polymarket_us order_endpoint=blocked",
         file=sys.stderr,
     )
+    pause_paid_calls()
+
+
+def pause_paid_calls() -> None:
+    """GROK_PAPER_PAUSED=true pins this process's daily xAI cap to $0.
+
+    Every paid paper call reserves against that cap first, so none can run.
+    The free scans keep running. The live veto runs in the politics process
+    and does not read this process's environment.
+    """
+    if str(os.environ.get(PAUSE_ENV) or "").strip().lower() != "true":
+        return
+    os.environ["GROK_DAILY_USD_CAP"] = "0"
+    print("[GROK_PAPER] paused paid_calls=blocked cap_usd=0", file=sys.stderr)
 
 def _acquire_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
