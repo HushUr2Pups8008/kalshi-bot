@@ -18,8 +18,10 @@ to bring the bot back if that ever makes sense.
 
 ### Machine state (Mac Studio)
 
-The launchd jobs below are booted out and disabled, not deleted. Their plists stay in
-`~/Library/LaunchAgents/` so a restart is one command per job.
+On 2026-12-08 every job below was disabled (`launchctl disable gui/501/<label>`) and
+unloaded (`launchctl bootout`). Nothing was deleted: the plists stay in
+`~/Library/LaunchAgents/`, so a restart is two commands per job (see below). After the
+shutdown, `launchctl list` showed no Kalshi jobs and no bot processes were running.
 
 | Label | What it did | Schedule |
 |---|---|---|
@@ -32,19 +34,21 @@ The launchd jobs below are booted out and disabled, not deleted. Their plists st
 | `com.jake.kalshi-bothealth` | `scripts/bothealth_launchd.sh --daily-review` | daily 05:00 |
 | `com.jake.kalshi-live-fill-log` | `scripts/copy_live_fill_log.py` | daily 06:05 |
 | `com.jake.kalshi-match-feedback-aggregator` | `python -m scripts.match_feedback_aggregator` | 4× daily |
-| `com.jake.kalshi-bot` | old single-bot `main.py` under caffeinate | present, not loaded |
+| `com.jake.kalshi-bot` | old single-bot `main.py` under caffeinate | was not loaded; now also disabled |
 
 Nothing bot-related lived in `/Library/LaunchAgents`, `/Library/LaunchDaemons`, cron, tmux,
 or screen. Ollama (`qwen2.5:7b`, `qwen3:14b`) was used only by the bot's governance and
-signal paths.
+signal paths. It was quit at shutdown; its models were kept (about 14 GB in `~/.ollama`).
+Ollama's own "open at login" item is managed by the Ollama app and must be switched off in
+System Settings → General → Login Items, or Ollama starts again at the next login.
 
 ### Grok / xAI
 
-The xAI key was never in `.env`. It was injected into the login session with
-`launchctl setenv XAI_API_KEY ...`, so every launchd job inherited it. Shutdown clears it
-with `launchctl unsetenv XAI_API_KEY`. Removing it from the machine does **not** stop
-billing: the key must be revoked, and auto top-up or billing turned off, in the xAI
-console by the account owner.
+The bot read `XAI_API_KEY` from `.env` (line 8, written `XAI_API_KEY =` with a space).
+At shutdown the value was blanked in the local `.env` (which is gitignored), so a restarted
+job would have no key. Removing it from the machine does **not** stop billing: the key
+must be revoked, and auto top-up or billing turned off, in the xAI console by the account
+owner.
 
 ## Why it was shut down
 
@@ -89,7 +93,7 @@ resolved weeks before any live order.
 
 1. Recreate the venv if needed (`brew install python@3.14`, then reinstall requirements).
 2. Start Ollama if governance is wanted (`open -a Ollama`).
-3. If Grok is wanted, create a new xAI key and run `launchctl setenv XAI_API_KEY <key>`.
+3. If Grok is wanted, create a new xAI key and put it on the `XAI_API_KEY=` line in `.env`.
 4. Re-enable and load a job (example for the paper LIP quoter):
 
    ```bash
